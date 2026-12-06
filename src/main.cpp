@@ -1,6 +1,5 @@
 #include <Arduino.h>
 #include <Preferences.h>           // memoria nao volatil (NVS)
-#include "DFRobotDFPlayerMini.h"   // modulo de audio
 #include "esp_sleep.h"             // deep sleep
 #include "driver/rtc_io.h"         // pull-up do pino de despertar
 
@@ -11,17 +10,13 @@
 #include "freertos/semphr.h"
 
 #include "pinout.h"       // mapa de pinos
-#include "app_config.h"   // tempos, limites e audios
+#include "app_config.h"   // tempos e limites
 
 #include "core_estatistica.h"     // mediana
 #include "core_classificador.h"   // HSV e base de calibracao
 #include "hal_cor.h"              // sensores de cor e LEDs
-
-
-// ----------------- OBJETOS E ESTADO -----------------
-DFRobotDFPlayerMini dfPlayer;
-bool audioInicializado = false;
-volatile bool audioOk = false;    // atualizado pelo diagnostico
+#include "hal_audio.h"            // DFPlayer e buzzer
+#include "mensagens.h"            // catalogo de audios do cartao SD
 
 typedef struct {
   uint16_t r;
@@ -51,8 +46,7 @@ RTC_DATA_ATTR bool dormiuPorBateria = false;
 
 Preferences prefs;
 
-void tocarAudioNota(const char* nota);
-void tocarAudio(uint8_t id);
+void tocarMensagem(Mensagem mensagem);
 
 void vTaskLeitura(void *pvParameters);
 void vTaskProcessamento(void *pvParameters);
@@ -87,7 +81,6 @@ static void registrarAtividade() {
   ultimaAtividadeMs = millis();
 }
 
-
 static void criarTask(TaskFunction_t f, const char *nome, uint32_t stackBytes,
                       UBaseType_t prio, TaskHandle_t *handle, BaseType_t core) {
   if (xTaskCreatePinnedToCore(f, nome, stackBytes, NULL, prio, handle, core) != pdPASS) {
@@ -96,56 +89,24 @@ static void criarTask(TaskFunction_t f, const char *nome, uint32_t stackBytes,
   }
 }
 
-static bool verificarAudio() {
-  for (uint8_t tentativa = 0; tentativa < 2; tentativa++) {
-    // descarta eventos pendentes do modulo
-    for (uint8_t i = 0; i < 16 && dfPlayer.available(); i++) {
-      dfPlayer.read();
-    }
-    int arquivos = dfPlayer.readFileCounts();
-    uint8_t comando = dfPlayer.readCommand();
-    if (arquivos > 0 && comando == 0x48) {
-      return true;
-    }
-    vTaskDelay(pdMS_TO_TICKS(200));
-  }
-  return false;
-}
-
-// Bipe simples no buzzer
-static void bipe(uint16_t ligadoMs, uint16_t desligadoMs) {
-  digitalWrite(BUZZER_PIN, HIGH);
-  vTaskDelay(pdMS_TO_TICKS(ligadoMs));
-  digitalWrite(BUZZER_PIN, LOW);
-  vTaskDelay(pdMS_TO_TICKS(desligadoMs));
-}
-
-// Alerta de falha de periferico: 3 bipes longos
-static void emitirAlerta() {
-  for (uint8_t i = 0; i < 3; i++) bipe(500, 200);
-}
-
 // Fallback quando o DFPlayer falha (FOp01)
 // Notas: 1 a 7 bipes curtos (2, 5, 10, 20, 50, 100, 200)
-// Nao identificada: 1 bipe longo | Sem nota: 2 bipes longos | Bateria: 3 bipes longos
-static void bipesFallback(uint8_t id) {
-  uint8_t curtos = 0, longos = 0;
-  switch (id) {
-    case AUDIO_2_REAIS:   curtos = 1; break;
-    case AUDIO_5_REAIS:   curtos = 2; break;
-    case AUDIO_10_REAIS:  curtos = 3; break;
-    case AUDIO_20_REAIS:  curtos = 4; break;
-    case AUDIO_50_REAIS:  curtos = 5; break;
-    case AUDIO_100_REAIS: curtos = 6; break;
-    case AUDIO_200_REAIS: curtos = 7; break;
-    case AUDIO_NAO_IDENT: longos = 1; break;
-    case AUDIO_SEM_NOTA:  longos = 2; break;
-    case AUDIO_BAT_FRACA:
-    case AUDIO_BAT_DESC:  longos = 3; break;
-    default: break;       // boas-vindas nao tem bipe
+// Nao identificada: 1 longo | Sem nota: 2 longos | Bateria: 3 longos
+static void bipesFallback(Mensagem mensagem) {
+  switch (mensagem) {
+    case Mensagem::R2:                  buzzer::sequencia(1, 0); break;
+    case Mensagem::R5:                  buzzer::sequencia(2, 0); break;
+    case Mensagem::R10:                 buzzer::sequencia(3, 0); break;
+    case Mensagem::R20:                 buzzer::sequencia(4, 0); break;
+    case Mensagem::R50:                 buzzer::sequencia(5, 0); break;
+    case Mensagem::R100:                buzzer::sequencia(6, 0); break;
+    case Mensagem::R200:                buzzer::sequencia(7, 0); break;
+    case Mensagem::NaoIdentificada:     buzzer::sequencia(0, 1); break;
+    case Mensagem::SemNota:             buzzer::sequencia(0, 2); break;
+    case Mensagem::BateriaFraca:
+    case Mensagem::BateriaDescarregada: buzzer::sequencia(0, 3); break;
+    default: break;   // boas-vindas nao tem bipe
   }
-  for (uint8_t i = 0; i < curtos; i++) bipe(120, 180);
-  for (uint8_t i = 0; i < longos; i++) bipe(600, 250);
 }
 
 // Le a bateria em mV (media de 16 leituras)
@@ -165,8 +126,8 @@ static void entrarDeepSleep(bool porBateria) {
   xSemaphoreTake(xMutexPerifericos, portMAX_DELAY);
 
   cor::desligar();
-  if (audioInicializado) dfPlayer.sleep();   // DFPlayer em modo de baixo consumo
-  digitalWrite(BUZZER_PIN, LOW);
+  audio::dormir();      // DFPlayer em modo de baixo consumo
+  buzzer::desligar();
 
   dormiuPorBateria = porBateria;
 
@@ -200,15 +161,11 @@ void setup() {
                 prefs.getUInt("desl_crit", 0), prefs.getUInt("ultima_mv", 0));
   prefs.end();
 
-  Serial2.begin(9600, SERIAL_8N1, DFPLAYER_RX_PIN, DFPLAYER_TX_PIN);
-
   pinMode(BOTAO_PIN, INPUT_PULLUP);
-  pinMode(BUZZER_PIN, OUTPUT);
-  digitalWrite(BUZZER_PIN, LOW);
 
   analogSetPinAttenuation(BAT_PIN, ADC_11db);   // faixa ate ~3,1 V no pino
 
-    // Sensores de cor e LEDs: pinos e ajustes vem de pinout.h e app_config.h
+  // Sensores de cor e LEDs: pinos e ajustes vem de pinout.h e app_config.h
   cor::Config cfgCor;
   cfgCor.sda1 = SDA_PIN;   cfgCor.scl1 = SCL_PIN;
   cfgCor.sda2 = SDA2_PIN;  cfgCor.scl2 = SCL2_PIN;
@@ -221,15 +178,14 @@ void setup() {
   cfgCor.esperaExtraMs = ESPERA_EXTRA_AMOSTRA_MS;
   cor::iniciar(cfgCor);
 
-  audioInicializado = dfPlayer.begin(Serial2);
-  audioOk = audioInicializado;
-  if (!audioInicializado) {
-    Serial.println("Erro ao inicializar o DFPlayer (verifique conexoes e cartao SD)");
-  } else {
-    Serial.println("DFPlayer inicializado.");
-    dfPlayer.setTimeOut(300);   // limita a espera das consultas ao modulo
-    dfPlayer.volume(30);        // 0 a 30
-  }
+  // Saida sonora
+  audio::Config cfgAudio;
+  cfgAudio.pinoRx = DFPLAYER_RX_PIN;
+  cfgAudio.pinoTx = DFPLAYER_TX_PIN;
+  cfgAudio.volume = DFPLAYER_VOLUME;
+  cfgAudio.timeoutMs = DFPLAYER_TIMEOUT_MS;
+  audio::iniciar(cfgAudio);
+  buzzer::iniciar(BUZZER_PIN);
 
   xFilaCores        = xQueueCreate(5, sizeof(DadosSensor_t));
   xFilaParaHSB      = xQueueCreate(5, sizeof(DadosSensor_t));
@@ -246,11 +202,11 @@ void setup() {
 
   // Ao ligar normalmente toca boas-vindas. Ao acordar pelo botao, ja faz a leitura.
   if (!acordouPeloBotao) {
-    tocarAudio(AUDIO_BOAS_VINDAS);
+    tocarMensagem(Mensagem::BoasVindas); 
   }
-
+  
   // Core 1: leitura e processamento | Core 0: energia e diagnostico
-  //         funcao             nome               stack prio handle                      core
+  //         funcao             nome               stack prio handle                   core
   criarTask(vTaskBotao,         "TaskBotao",       2048, 3, &xTaskBotaoHandle,         1);
   criarTask(vTaskLeitura,       "TaskLeitura",     4096, 2, &xTaskLeituraHandle,       1);
   criarTask(vTaskProcessamento, "TaskProcessa",    4096, 2, &xTaskProcessamentoHandle, 1);
@@ -356,10 +312,10 @@ void vTaskProcessamento(void *pvParameters) {
       }
 
       if (semNota) {
-        tocarAudioNota("Nenhuma Nota");
+        tocarMensagem(Mensagem::SemNota);
         imprimirAguardando();
       } else if (d.saturado) {
-        tocarAudioNota("Nao identificada");
+        tocarMensagem(Mensagem::NaoIdentificada);
         imprimirAguardando();
       } else if (xQueueSend(xFilaParaHSB, &d, pdMS_TO_TICKS(100)) != pdTRUE) {
         logSerial("Erro: fila HSB cheia, leitura descartada.");
@@ -379,17 +335,16 @@ void vTaskCalcRGBtoHSB(void *pvParameters) {
     if (xQueueReceive(xFilaParaHSB, &dados, portMAX_DELAY) == pdTRUE) {
 
       CorHsv cor = rgbParaHsv(dados.r, dados.g, dados.b, dados.c);
-      const char *nota = nomeCedula(classificar(cor, dados.c));
-
-      if (xSemaphoreTake(xMutexSerial, pdMS_TO_TICKS(100)) == pdTRUE) {
+      Cedula cedula = classificar(cor, dados.c);
+        if (xSemaphoreTake(xMutexSerial, pdMS_TO_TICKS(100)) == pdTRUE) {
         Serial.print("H: "); Serial.print(cor.h, 1);
         Serial.print(" | S: "); Serial.print(cor.s, 2);
         Serial.print(" | V: "); Serial.print(cor.v, 2);
-        Serial.print(" || Resultado: "); Serial.println(nota);
+        Serial.print(" || Resultado: "); Serial.println(nomeCedula(cedula));
         xSemaphoreGive(xMutexSerial);
       }
 
-      tocarAudioNota(nota);
+      tocarMensagem(mensagemDaCedula(cedula));
       imprimirAguardando();
       logStack("CalcHSB");
     }
@@ -406,19 +361,18 @@ void vTaskDiagnostico(void *pvParameters) {
 
     bool estadoSensor1 = !cor::emUso(1) || cor::responde(1);
     bool estadoSensor2 = !cor::emUso(2) || cor::responde(2);
-    bool estadoAudio   = audioInicializado && verificarAudio();
-    audioOk = estadoAudio;   // ativa ou desativa o fallback no buzzer
+    bool estadoAudio   = audio::verificar();   // tambem ativa ou desativa o fallback
 
     xSemaphoreGive(xMutexPerifericos);
 
     if (xSemaphoreTake(xMutexSerial, pdMS_TO_TICKS(100)) == pdTRUE) {
       Serial.println("=========================");
       Serial.println("DIAGNOSTICO DO VCASH");
-      if (MODO_SENSORES != 1) {
+      if (cor::emUso(1)) {
         Serial.print("Sensor 1: ");
         Serial.println(estadoSensor1 ? "OK" : "FALHA");
       }
-      if (MODO_SENSORES != 0) {
+      if (cor::emUso(2)) {
         Serial.print("Sensor 2: ");
         Serial.println(estadoSensor2 ? "OK" : "FALHA");
       }
@@ -429,7 +383,7 @@ void vTaskDiagnostico(void *pvParameters) {
     }
 
     if (!estadoSensor1 || !estadoSensor2 || !estadoAudio) {
-      emitirAlerta();
+      buzzer::alerta();
     }
 
     vTaskDelayUntil(&ultimoWake, pdMS_TO_TICKS(PERIODO_DIAGNOSTICO_MS));
@@ -467,7 +421,7 @@ void vTaskEnergia(void *pvParameters) {
         vTaskDelay(pdMS_TO_TICKS(2000));
         mv = lerBateriaMv();
         if (mv < BAT_CRITICA_MV && mv >= BAT_AUSENTE_MV) {
-          tocarAudio(AUDIO_BAT_DESC);
+          tocarMensagem(Mensagem::BateriaDescarregada);
           vTaskDelay(pdMS_TO_TICKS(3000));   // espera o audio terminar
 
           // salva o estado na memoria nao volatil
@@ -481,7 +435,7 @@ void vTaskEnergia(void *pvParameters) {
       } else if (mv < BAT_FRACA_MV) {
         uint32_t agoraS = millis() / 1000;
         if (!avisouFraca || (agoraS - ultimoAvisoS) >= REPETE_AVISO_S) {
-          tocarAudio(AUDIO_BAT_FRACA);
+          tocarMensagem(Mensagem::BateriaFraca);
           avisouFraca = true;
           ultimoAvisoS = agoraS;
         }
@@ -502,42 +456,24 @@ void vTaskEnergia(void *pvParameters) {
 }
 
 // ----------------- AUDIO -----------------
-// Toca um audio pelo numero. Se o DFPlayer falhar, usa o buzzer.
-void tocarAudio(uint8_t id) {
+// Toca uma mensagem. Se o DFPlayer falhar, usa o buzzer.
+void tocarMensagem(Mensagem mensagem) {
   xSemaphoreTake(xMutexPerifericos, portMAX_DELAY);
-
-  if (audioOk) {
-    dfPlayer.playMp3Folder(id);   // toca /mp3/000X.mp3
-  } else {
-    bipesFallback(id);
-  }
-
+  if (audio::operante()) audio::tocar(static_cast<uint8_t>(mensagem));
+  else                   bipesFallback(mensagem);
   xSemaphoreGive(xMutexPerifericos);
 
   // mede o tempo entre o botao e o comando de audio (RNF03)
-  if (tempoBotaoMs != 0 && id != AUDIO_BAT_FRACA && id != AUDIO_BAT_DESC) {
+  bool avisoDeBateria = (mensagem == Mensagem::BateriaFraca ||
+                         mensagem == Mensagem::BateriaDescarregada);
+  if (tempoBotaoMs != 0 && !avisoDeBateria) {
     uint32_t dt = millis() - tempoBotaoMs;
     tempoBotaoMs = 0;
     if (xSemaphoreTake(xMutexSerial, pdMS_TO_TICKS(100)) == pdTRUE) {
-      Serial.printf("Tempo botao -> comando de audio: %u ms\n", dt);
+      Serial.printf("Tempo botao -> comando de audio: %u ms\n", (unsigned)dt);
       xSemaphoreGive(xMutexSerial);
     }
   }
 
   registrarAtividade();
-}
-
-// Converte o nome da nota no numero do audio
-void tocarAudioNota(const char* nota) {
-  uint8_t id;
-  if      (strcmp(nota, "R$ 2,00")   == 0) id = AUDIO_2_REAIS;
-  else if (strcmp(nota, "R$ 5,00")   == 0) id = AUDIO_5_REAIS;
-  else if (strcmp(nota, "R$ 10,00")  == 0) id = AUDIO_10_REAIS;
-  else if (strcmp(nota, "R$ 20,00")  == 0) id = AUDIO_20_REAIS;
-  else if (strcmp(nota, "R$ 50,00")  == 0) id = AUDIO_50_REAIS;
-  else if (strcmp(nota, "R$ 100,00") == 0) id = AUDIO_100_REAIS;
-  else if (strcmp(nota, "R$ 200,00") == 0) id = AUDIO_200_REAIS;
-  else if (strcmp(nota, "Nenhuma Nota") == 0) id = AUDIO_SEM_NOTA;
-  else id = AUDIO_NAO_IDENT;
-  tocarAudio(id);
 }
