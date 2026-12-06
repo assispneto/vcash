@@ -1,7 +1,4 @@
 #include <Arduino.h>
-#include <Preferences.h>           // memoria nao volatil (NVS)
-#include "esp_sleep.h"             // deep sleep
-#include "driver/rtc_io.h"         // pull-up do pino de despertar
 
 // FreeRTOS
 #include "freertos/FreeRTOS.h"
@@ -16,6 +13,7 @@
 #include "core_classificador.h"   // HSV e base de calibracao
 #include "hal_cor.h"              // sensores de cor e LEDs
 #include "hal_audio.h"            // DFPlayer e buzzer
+#include "hal_energia.h"          // bateria, NVS e deep sleep
 #include "mensagens.h"            // catalogo de audios do cartao SD
 
 typedef struct {
@@ -40,11 +38,6 @@ TaskHandle_t xTaskEnergiaHandle       = NULL;
 
 volatile uint32_t ultimaAtividadeMs = 0;   // ultimo uso (botao ou audio)
 volatile uint32_t tempoBotaoMs      = 0;   // instante do botao, para medir resposta
-
-// Guardado na RTC: sobrevive ao deep sleep
-RTC_DATA_ATTR bool dormiuPorBateria = false;
-
-Preferences prefs;
 
 void tocarMensagem(Mensagem mensagem);
 
@@ -109,19 +102,9 @@ static void bipesFallback(Mensagem mensagem) {
   }
 }
 
-// Le a bateria em mV (media de 16 leituras)
-static uint32_t lerBateriaMv() {
-  uint32_t soma = 0;
-  for (uint8_t i = 0; i < 16; i++) {
-    soma += analogReadMilliVolts(BAT_PIN);
-    vTaskDelay(pdMS_TO_TICKS(2));
-  }
-  return (uint32_t)((soma / 16) * FATOR_DIVISOR);
-}
-
-// Desliga perifericos e entra em deep sleep.
-// Acorda quando o botao for pressionado (nivel baixo no GPIO33).
-static void entrarDeepSleep(bool porBateria) {
+// Desliga os perifericos e entra em deep sleep.
+// Acorda quando o botao for pressionado.
+[[noreturn]] static void entrarDeepSleep(bool porBateria) {
   // garante que nenhuma leitura ou audio esta em andamento
   xSemaphoreTake(xMutexPerifericos, portMAX_DELAY);
 
@@ -129,41 +112,36 @@ static void entrarDeepSleep(bool porBateria) {
   audio::dormir();      // DFPlayer em modo de baixo consumo
   buzzer::desligar();
 
-  dormiuPorBateria = porBateria;
-
   if (xSemaphoreTake(xMutexSerial, pdMS_TO_TICKS(200)) == pdTRUE) {
     Serial.println(porBateria ? "Bateria critica: entrando em deep sleep."
                               : "Inatividade: entrando em deep sleep.");
     Serial.flush();
   }
 
-  rtc_gpio_pullup_en((gpio_num_t)BOTAO_PIN);
-  rtc_gpio_pulldown_dis((gpio_num_t)BOTAO_PIN);
-  esp_sleep_enable_ext0_wakeup((gpio_num_t)BOTAO_PIN, 0);
-  esp_deep_sleep_start();
+  energia::dormir(porBateria);
 }
 
 // ----------------- SETUP -----------------
 void setup() {
   Serial.begin(115200);
 
-  esp_sleep_wakeup_cause_t causa = esp_sleep_get_wakeup_cause();
-  bool acordouPeloBotao = (causa == ESP_SLEEP_WAKEUP_EXT0);
+  // Energia primeiro: trata o despertar antes de usar o pino do botao
+  energia::Config cfgEnergia;
+  cfgEnergia.pinoBateria = BAT_PIN;
+  cfgEnergia.fatorDivisor = FATOR_DIVISOR;
+  cfgEnergia.pinoDespertar = BOTAO_PIN;
+  bool acordouPeloBotao = energia::iniciar(cfgEnergia);
+
   if (acordouPeloBotao) {
-    rtc_gpio_deinit((gpio_num_t)BOTAO_PIN);   // devolve o pino ao modo digital
-    Serial.println(dormiuPorBateria ? "Acordou pelo botao (estava sem bateria)."
-                                    : "Acordou pelo botao.");
+    Serial.println(energia::dormiuPorBateria() ? "Acordou pelo botao (estava sem bateria)."
+                                               : "Acordou pelo botao.");
   }
 
-  // Mostra o historico salvo na memoria nao volatil
-  prefs.begin("vcash", true);
+  energia::Historico historico = energia::lerHistorico();
   Serial.printf("Desligamentos por bateria critica: %u (ultima tensao: %u mV)\n",
-                prefs.getUInt("desl_crit", 0), prefs.getUInt("ultima_mv", 0));
-  prefs.end();
+                (unsigned)historico.desligamentosCriticos, (unsigned)historico.ultimaTensaoMv);
 
   pinMode(BOTAO_PIN, INPUT_PULLUP);
-
-  analogSetPinAttenuation(BAT_PIN, ADC_11db);   // faixa ate ~3,1 V no pino
 
   // Sensores de cor e LEDs: pinos e ajustes vem de pinout.h e app_config.h
   cor::Config cfgCor;
@@ -405,31 +383,25 @@ void vTaskEnergia(void *pvParameters) {
     // ---- Bateria ----
     if (segundos >= PERIODO_BATERIA_S) {
       segundos = 0;
-      uint32_t mv = lerBateriaMv();
+      uint32_t mv = energia::lerBateriaMv();
 
       if (xSemaphoreTake(xMutexSerial, pdMS_TO_TICKS(100)) == pdTRUE) {
-        Serial.printf("Bateria: %u mV\n", mv);
+        Serial.printf("Bateria: %u mV\n", (unsigned)mv);
         xSemaphoreGive(xMutexSerial);
       }
 
       if (mv < BAT_AUSENTE_MV) {
-        // leitura impossivel para a celula: divisor desligado ou alimentado por USB
+        // leitura impossivel para a celula: divisor desligado
         if (!divisorAusente) logSerial("Aviso: leitura de bateria invalida, monitoramento ignorado.");
         divisorAusente = true;
       } else if (mv < BAT_CRITICA_MV) {
         // confirma depois de 2 s para evitar queda momentanea durante o audio
         vTaskDelay(pdMS_TO_TICKS(2000));
-        mv = lerBateriaMv();
+        mv = energia::lerBateriaMv();
         if (mv < BAT_CRITICA_MV && mv >= BAT_AUSENTE_MV) {
           tocarMensagem(Mensagem::BateriaDescarregada);
-          vTaskDelay(pdMS_TO_TICKS(3000));   // espera o audio terminar
-
-          // salva o estado na memoria nao volatil
-          prefs.begin("vcash", false);
-          prefs.putUInt("desl_crit", prefs.getUInt("desl_crit", 0) + 1);
-          prefs.putUInt("ultima_mv", mv);
-          prefs.end();
-
+          vTaskDelay(pdMS_TO_TICKS(3000));             // espera o audio terminar
+          energia::registrarDesligamentoCritico(mv);   // salva na memoria nao volatil
           entrarDeepSleep(true);
         }
       } else if (mv < BAT_FRACA_MV) {
