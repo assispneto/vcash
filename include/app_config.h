@@ -9,10 +9,8 @@
 // ----------------- SENSORES -----------------
 // 0 = so sensor 1, 1 = so sensor 2, 2 = os dois com media
 constexpr uint8_t  MODO_SENSORES           = 2;
-constexpr uint8_t  TCS_ENDERECO            = 0x29;
 
 constexpr uint16_t LIMITE_PROXIMIDADE      = 150;                       // C abaixo disso = sem nota
-constexpr uint32_t CONTAGEM_MAXIMA         = 1024UL * (256 - 0xEB);     // saturacao com integracao de 50 ms
 constexpr uint8_t  N_AMOSTRAS              = 7;                         // amostras por leitura
 constexpr uint32_t ESPERA_EXTRA_AMOSTRA_MS = 0;                         // pausa extra entre amostras
 constexpr uint8_t  LED_DUTY                = 80;                        // brilho do led 1 (0-255)

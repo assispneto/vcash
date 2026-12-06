@@ -1,7 +1,5 @@
 #include <Arduino.h>
-#include <Wire.h>                  // comunicacao I2C
 #include <Preferences.h>           // memoria nao volatil (NVS)
-#include "Adafruit_TCS34725.h"     // sensor de cor
 #include "DFRobotDFPlayerMini.h"   // modulo de audio
 #include "esp_sleep.h"             // deep sleep
 #include "driver/rtc_io.h"         // pull-up do pino de despertar
@@ -17,17 +15,13 @@
 
 #include "core_estatistica.h"     // mediana
 #include "core_classificador.h"   // HSV e base de calibracao
+#include "hal_cor.h"              // sensores de cor e LEDs
+
 
 // ----------------- OBJETOS E ESTADO -----------------
 DFRobotDFPlayerMini dfPlayer;
 bool audioInicializado = false;
 volatile bool audioOk = false;    // atualizado pelo diagnostico
-
-// Os dois sensores usam o endereco 0x29, por isso cada um tem seu barramento
-Adafruit_TCS34725 tcs1 = Adafruit_TCS34725(TCS34725_INTEGRATIONTIME_50MS, TCS34725_GAIN_4X);
-Adafruit_TCS34725 tcs2 = Adafruit_TCS34725(TCS34725_INTEGRATIONTIME_50MS, TCS34725_GAIN_4X);
-bool sensor1Ok = false;
-bool sensor2Ok = false;
 
 typedef struct {
   uint16_t r;
@@ -93,17 +87,6 @@ static void registrarAtividade() {
   ultimaAtividadeMs = millis();
 }
 
-// Tenta iniciar um sensor ate 3 vezes
-static bool iniciarSensor(Adafruit_TCS34725 &sensor, TwoWire &barramento) {
-  for (uint8_t t = 0; t < 3; t++) {
-    if (sensor.begin(TCS34725_ADDRESS, &barramento)) {
-      sensor.disable();   // fica em repouso ate a leitura
-      return true;
-    }
-    delay(200);
-  }
-  return false;
-}
 
 static void criarTask(TaskFunction_t f, const char *nome, uint32_t stackBytes,
                       UBaseType_t prio, TaskHandle_t *handle, BaseType_t core) {
@@ -111,11 +94,6 @@ static void criarTask(TaskFunction_t f, const char *nome, uint32_t stackBytes,
     Serial.printf("Erro ao criar a task %s\n", nome);
     for (;;) delay(1000);
   }
-}
-
-static bool verificarSensor(TwoWire &barramento) {
-  barramento.beginTransmission(0x29);
-  return barramento.endTransmission() == 0;
 }
 
 static bool verificarAudio() {
@@ -186,10 +164,7 @@ static void entrarDeepSleep(bool porBateria) {
   // garante que nenhuma leitura ou audio esta em andamento
   xSemaphoreTake(xMutexPerifericos, portMAX_DELAY);
 
-  analogWrite(LED_PIN, 0);
-  analogWrite(LED2_PIN, 0);
-  if (sensor1Ok) tcs1.disable();
-  if (sensor2Ok) tcs2.disable();
+  cor::desligar();
   if (audioInicializado) dfPlayer.sleep();   // DFPlayer em modo de baixo consumo
   digitalWrite(BUZZER_PIN, LOW);
 
@@ -225,9 +200,6 @@ void setup() {
                 prefs.getUInt("desl_crit", 0), prefs.getUInt("ultima_mv", 0));
   prefs.end();
 
-  Wire.begin(SDA_PIN, SCL_PIN);       // sensor 1
-  Wire1.begin(SDA2_PIN, SCL2_PIN);    // sensor 2
-
   Serial2.begin(9600, SERIAL_8N1, DFPLAYER_RX_PIN, DFPLAYER_TX_PIN);
 
   pinMode(BOTAO_PIN, INPUT_PULLUP);
@@ -236,23 +208,18 @@ void setup() {
 
   analogSetPinAttenuation(BAT_PIN, ADC_11db);   // faixa ate ~3,1 V no pino
 
-  // LEDs comecam apagados
-  pinMode(LED_PIN, OUTPUT);
-  analogWrite(LED_PIN, 0);
-  pinMode(LED2_PIN, OUTPUT);
-  analogWrite(LED2_PIN, 0);
-
-  if (MODO_SENSORES == 0 || MODO_SENSORES == 2) {
-    sensor1Ok = iniciarSensor(tcs1, Wire);
-    Serial.println(sensor1Ok ? "Sensor 1 (Wire) inicializado." : "Erro: sensor 1 nao encontrado!");
-  }
-  if (MODO_SENSORES == 1 || MODO_SENSORES == 2) {
-    sensor2Ok = iniciarSensor(tcs2, Wire1);
-    Serial.println(sensor2Ok ? "Sensor 2 (Wire1) inicializado." : "Erro: sensor 2 nao encontrado!");
-  }
-  if (!sensor1Ok && !sensor2Ok) {
-    Serial.println("Erro: nenhum TCS34725 disponivel! Verifique as ligacoes.");
-  }
+    // Sensores de cor e LEDs: pinos e ajustes vem de pinout.h e app_config.h
+  cor::Config cfgCor;
+  cfgCor.sda1 = SDA_PIN;   cfgCor.scl1 = SCL_PIN;
+  cfgCor.sda2 = SDA2_PIN;  cfgCor.scl2 = SCL2_PIN;
+  cfgCor.led1 = LED_PIN;   cfgCor.led2 = LED2_PIN;
+  cfgCor.dutyLed1 = LED_DUTY;
+  cfgCor.dutyLed2 = LED2_DUTY;
+  cfgCor.modo = MODO_SENSORES;
+  cfgCor.nAmostras = N_AMOSTRAS;
+  cfgCor.estabilizacaoMs = ESTABILIZACAO_LED_MS;
+  cfgCor.esperaExtraMs = ESPERA_EXTRA_AMOSTRA_MS;
+  cor::iniciar(cfgCor);
 
   audioInicializado = dfPlayer.begin(Serial2);
   audioOk = audioInicializado;
@@ -330,13 +297,12 @@ void vTaskBotao(void *pvParameters) {
 
 // ----------------- TASK LEITURA -----------------
 void vTaskLeitura(void *pvParameters) {
-  uint16_t vr[N_AMOSTRAS], vg[N_AMOSTRAS], vb[N_AMOSTRAS], vc[N_AMOSTRAS];
-  uint16_t r, g, b, c;
+  cor::Amostras amostras;
 
   for (;;) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 
-    if (!sensor1Ok && !sensor2Ok) {   // evita divisao por zero
+    if (!cor::disponivel()) {
       imprimirAguardando();
       continue;
     }
@@ -344,69 +310,18 @@ void vTaskLeitura(void *pvParameters) {
     logSerial("=========================================");
     logSerial("LEITURA INICIADA: mantenha a nota parada no sensor...");
 
+    // aquisicao com acesso exclusivo aos perifericos
     xSemaphoreTake(xMutexPerifericos, portMAX_DELAY);
-
-    // 1. Acende os LEDs dos sensores em uso
-    if (sensor1Ok) analogWrite(LED_PIN, LED_DUTY);
-    if (sensor2Ok) analogWrite(LED2_PIN, LED2_DUTY);
-
-    // 2. Espera a luz estabilizar
-    vTaskDelay(pdMS_TO_TICKS(ESTABILIZACAO_LED_MS));
-
-    // 3. Ativa os sensores
-    if (sensor1Ok) tcs1.enable();
-    if (sensor2Ok) tcs2.enable();
-
-    // Leitura descartada (garante um ciclo de integracao novo)
-    if (sensor1Ok) tcs1.getRawData(&r, &g, &b, &c);
-    if (sensor2Ok) tcs2.getRawData(&r, &g, &b, &c);
-
-    bool saturado = false;
-
-    for (uint8_t i = 0; i < N_AMOSTRAS; i++) {
-      uint32_t somaR = 0, somaG = 0, somaB = 0, somaC = 0;
-      uint8_t  nSensores = 0;
-
-      if (sensor1Ok) {
-        tcs1.getRawData(&r, &g, &b, &c);
-        if (r >= CONTAGEM_MAXIMA || g >= CONTAGEM_MAXIMA ||
-            b >= CONTAGEM_MAXIMA || c >= CONTAGEM_MAXIMA) saturado = true;
-        somaR += r; somaG += g; somaB += b; somaC += c;
-        nSensores++;
-      }
-      if (sensor2Ok) {
-        tcs2.getRawData(&r, &g, &b, &c);
-        if (r >= CONTAGEM_MAXIMA || g >= CONTAGEM_MAXIMA ||
-            b >= CONTAGEM_MAXIMA || c >= CONTAGEM_MAXIMA) saturado = true;
-        somaR += r; somaG += g; somaB += b; somaC += c;
-        nSensores++;
-      }
-
-      // com um sensor so, a media e o proprio valor
-      vr[i] = somaR / nSensores;
-      vg[i] = somaG / nSensores;
-      vb[i] = somaB / nSensores;
-      vc[i] = somaC / nSensores;
-
-      if (ESPERA_EXTRA_AMOSTRA_MS > 0) vTaskDelay(pdMS_TO_TICKS(ESPERA_EXTRA_AMOSTRA_MS));
-    }
-
-    // 4. Desativa os sensores
-    if (sensor1Ok) tcs1.disable();
-    if (sensor2Ok) tcs2.disable();
-
-    // 5. Apaga os LEDs
-    analogWrite(LED_PIN, 0);
-    analogWrite(LED2_PIN, 0);
-
+    cor::adquirir(amostras);
     xSemaphoreGive(xMutexPerifericos);
 
+    // mediana de cada canal descarta amostras com ruido
     DadosSensor_t med;
-    med.r = mediana(vr, N_AMOSTRAS);
-    med.g = mediana(vg, N_AMOSTRAS);
-    med.b = mediana(vb, N_AMOSTRAS);
-    med.c = mediana(vc, N_AMOSTRAS);
-    med.saturado = saturado;
+    med.r = mediana(amostras.r, amostras.n);
+    med.g = mediana(amostras.g, amostras.n);
+    med.b = mediana(amostras.b, amostras.n);
+    med.c = mediana(amostras.c, amostras.n);
+    med.saturado = amostras.saturado;
 
     ulTaskNotifyTake(pdTRUE, 0);   // descarta apertos feitos durante a leitura
 
@@ -489,8 +404,8 @@ void vTaskDiagnostico(void *pvParameters) {
   for (;;) {
     xSemaphoreTake(xMutexPerifericos, portMAX_DELAY);
 
-    bool estadoSensor1 = (MODO_SENSORES == 1) || (sensor1Ok && verificarSensor(Wire));
-    bool estadoSensor2 = (MODO_SENSORES == 0) || (sensor2Ok && verificarSensor(Wire1));
+    bool estadoSensor1 = !cor::emUso(1) || cor::responde(1);
+    bool estadoSensor2 = !cor::emUso(2) || cor::responde(2);
     bool estadoAudio   = audioInicializado && verificarAudio();
     audioOk = estadoAudio;   // ativa ou desativa o fallback no buzzer
 
