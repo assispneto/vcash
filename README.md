@@ -185,6 +185,6 @@ Veja o [CHANGELOG](CHANGELOG.md).
 ## Autores
 
 - Átila Oliveira Moura
-- Francisco de Assis Paiva Neto
+- Assis Paiva Neto
 
 Orientação: Profa. Jermana Lopes de Moraes
