@@ -12,69 +12,9 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 
-// ----------------- PINOS -----------------
-// Sensor 1 -> barramento I2C 0 (Wire)
-#define SDA_PIN   21
-#define SCL_PIN   22
+#include "pinout.h"       // mapa de pinos
+#include "app_config.h"   // tempos, limites e audios
 
-// Sensor 2 -> barramento I2C 1 (Wire1)
-#define SDA2_PIN  25
-#define SCL2_PIN  26
-
-#define LED_PIN    4    // led externo do sensor 1
-#define LED2_PIN   27   // led externo do sensor 2
-#define BOTAO_PIN  33   // botao (precisa ser pino RTC para acordar do deep sleep)
-#define BUZZER_PIN 13   // buzzer de alerta e fallback
-#define BAT_PIN    34   // leitura da bateria pelo divisor de tensao
-
-// DFPlayer na Serial2
-#define DFPLAYER_RX_PIN 16
-#define DFPLAYER_TX_PIN 17
-
-// ----------------- SELECAO DE SENSORES -----------------
-// 0 = so sensor 1, 1 = so sensor 2, 2 = os dois com media
-#define MODO_SENSORES 2
-
-// ----------------- PARAMETROS DE LEITURA -----------------
-#define LIMITE_PROXIMIDADE 150                       // canal C abaixo disso = sem nota
-#define CONTAGEM_MAXIMA    (1024UL * (256 - 0xEB))   // saturacao com integracao de 50 ms
-
-#define N_AMOSTRAS               7     // amostras por leitura
-#define ESPERA_EXTRA_AMOSTRA_MS  0     // pausa extra entre amostras
-#define PERIODO_BOTAO_MS         10    // periodo de varredura do botao
-#define DEBOUNCE_AMOSTRAS        3     // amostras iguais para validar o botao
-#define LED_DUTY                 80    // brilho do led 1 (0-255)
-#define LED2_DUTY                80    // brilho do led 2 (0-255)
-#define ESTABILIZACAO_LED_MS     10    // espera da luz antes de ler
-
-// ----------------- PARAMETROS DE ENERGIA -----------------
-#define FATOR_DIVISOR        2.0f     // divisor 100k + 100k
-#define BAT_FRACA_MV         3500     // aviso de bateria fraca
-#define BAT_CRITICA_MV       3300     // desliga em deep sleep
-#define BAT_AUSENTE_MV       2500     // abaixo disso o divisor nao esta ligado
-#define PERIODO_ENERGIA_MS   1000     // ciclo da task de energia
-#define PERIODO_BATERIA_S    60       // le a bateria a cada 60 s
-#define REPETE_AVISO_S       300      // repete aviso de bateria fraca a cada 5 min
-#define INATIVIDADE_MS       60000    // sem uso por 60 s = deep sleep
-
-// ----------------- DIAGNOSTICO -----------------
-#define PERIODO_DIAGNOSTICO_MS 30000  // verifica perifericos a cada 30 s
-
-// ----------------- AUDIOS NO CARTAO SD (/mp3) -----------------
-#define AUDIO_2_REAIS       1   // "essa eh uma nota de 2 reais"
-#define AUDIO_5_REAIS       2   // "essa eh uma nota de 5 reais"
-#define AUDIO_10_REAIS      3   // "essa eh uma nota de 10 reais"
-#define AUDIO_20_REAIS      4   // "essa eh uma nota de 20 reais"
-#define AUDIO_100_REAIS     5   // "essa eh uma nota de 100 reais"
-#define AUDIO_NAO_IDENT     6   // "nao consegui identificar"
-#define AUDIO_BOAS_VINDAS   7   // "vou ajudar a identificar qual cedula de dinheiro voce tem"
-#define AUDIO_50_REAIS      8   // "essa eh uma nota de 50 reais"
-#define AUDIO_200_REAIS     9   // "essa eh uma nota de 200 reais"
-#define AUDIO_SEM_NOTA      10   // "nenhuma nota detectada"
-#define AUDIO_BAT_FRACA     11   // "bateria fraca"
-#define AUDIO_BAT_DESC      12   // "bateria descarregada"
-
-#define DEBUG_STACK 0
 
 // ----------------- OBJETOS E ESTADO -----------------
 DFRobotDFPlayerMini dfPlayer;
