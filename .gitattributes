@@ -1,0 +1,10 @@
+# Fim de linha padrao LF no repositorio (evita avisos LF/CRLF no Windows)
+* text=auto eol=lf
+
+# Arquivos binarios: o git nao mexe no conteudo
+*.png  binary
+*.jpg  binary
+*.mp3  binary
+*.pdf  binary
+*.docx binary
+*.stl  binary
