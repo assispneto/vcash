@@ -42,15 +42,15 @@ constexpr uint32_t PERIODO_DIAGNOSTICO_MS  = 30000;  // verifica perifericos a c
 
 // ----------------- AUDIOS (/mp3/000X.mp3) -----------------
 // Provisorio: no passo do modulo de audio viram um enum class
-constexpr uint8_t AUDIO_2_REAIS     = 1;
-constexpr uint8_t AUDIO_5_REAIS     = 2;
-constexpr uint8_t AUDIO_10_REAIS    = 3;
-constexpr uint8_t AUDIO_20_REAIS    = 4;
-constexpr uint8_t AUDIO_100_REAIS   = 5;
-constexpr uint8_t AUDIO_NAO_IDENT   = 6;    // "nao consegui identificar"
-constexpr uint8_t AUDIO_BOAS_VINDAS = 7;
-constexpr uint8_t AUDIO_50_REAIS    = 8;
-constexpr uint8_t AUDIO_200_REAIS   = 9;
+constexpr uint8_t AUDIO_2_REAIS     = 1;    // "Essa eh uma nota de 2 reais"
+constexpr uint8_t AUDIO_5_REAIS     = 2;    // "Essa eh uma nota de 5 reais"
+constexpr uint8_t AUDIO_10_REAIS    = 3;    // "Essa eh uma nota de 10 reais"
+constexpr uint8_t AUDIO_20_REAIS    = 4;    // "Essa eh uma nota de 20 reais"
+constexpr uint8_t AUDIO_100_REAIS   = 5;    // "Essa eh uma nota de 100 reais"
+constexpr uint8_t AUDIO_NAO_IDENT   = 6;    // "Vou te ajudar a identificar qual cedula de dinheiro voce tem"
+constexpr uint8_t AUDIO_BOAS_VINDAS = 7;    // "nao consegui identificar"
+constexpr uint8_t AUDIO_50_REAIS    = 8;    // "Essa eh uma nota de 50 reaiss"
+constexpr uint8_t AUDIO_200_REAIS   = 9;    // "Essa eh uma nota de 200 reais"
 constexpr uint8_t AUDIO_SEM_NOTA    = 10;   // "nenhuma nota detectada"
 constexpr uint8_t AUDIO_BAT_FRACA   = 11;   // "bateria fraca"
 constexpr uint8_t AUDIO_BAT_DESC    = 12;   // "bateria descarregada"

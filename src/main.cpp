@@ -15,6 +15,8 @@
 #include "pinout.h"       // mapa de pinos
 #include "app_config.h"   // tempos, limites e audios
 
+#include "core_estatistica.h"     // mediana
+#include "core_classificador.h"   // HSV e base de calibracao
 
 // ----------------- OBJETOS E ESTADO -----------------
 DFRobotDFPlayerMini dfPlayer;
@@ -55,7 +57,6 @@ RTC_DATA_ATTR bool dormiuPorBateria = false;
 
 Preferences prefs;
 
-const char* identificarNota(float h, float s, float v, uint16_t c);
 void tocarAudioNota(const char* nota);
 void tocarAudio(uint8_t id);
 
@@ -90,20 +91,6 @@ static void logStack(const char *nome) {
 
 static void registrarAtividade() {
   ultimaAtividadeMs = millis();
-}
-
-// Mediana por insertion sort
-static uint16_t mediana(uint16_t *v, uint8_t n) {
-  for (uint8_t i = 1; i < n; i++) {
-    uint16_t chave = v[i];
-    int8_t j = (int8_t)i - 1;
-    while (j >= 0 && v[j] > chave) {
-      v[j + 1] = v[j];
-      j--;
-    }
-    v[j + 1] = chave;
-  }
-  return v[n / 2];
 }
 
 // Tenta iniciar um sensor ate 3 vezes
@@ -472,43 +459,17 @@ void vTaskProcessamento(void *pvParameters) {
 // Converte para HSV e classifica a nota
 void vTaskCalcRGBtoHSB(void *pvParameters) {
   DadosSensor_t dados;
-  float h, s, v;
 
   for (;;) {
     if (xQueueReceive(xFilaParaHSB, &dados, portMAX_DELAY) == pdTRUE) {
 
-      if (dados.c == 0) {
-        h = 0; s = 0; v = 0;
-      } else {
-        float R = (float)dados.r / dados.c;
-        float G = (float)dados.g / dados.c;
-        float B = (float)dados.b / dados.c;
-
-        float max_val = max(R, max(G, B));
-        float min_val = min(R, min(G, B));
-        float delta = max_val - min_val;
-
-        v = max_val;
-        s = (max_val == 0) ? 0 : (delta / max_val);
-
-        if (delta == 0) {
-          h = 0;
-        } else if (max_val == R) {
-          h = 60.0f * fmodf(((G - B) / delta), 6.0f);
-        } else if (max_val == G) {
-          h = 60.0f * (((B - R) / delta) + 2.0f);
-        } else {
-          h = 60.0f * (((R - G) / delta) + 4.0f);
-        }
-        if (h < 0) h += 360.0f;
-      }
-
-      const char *nota = identificarNota(h, s, v, dados.c);
+      CorHsv cor = rgbParaHsv(dados.r, dados.g, dados.b, dados.c);
+      const char *nota = nomeCedula(classificar(cor, dados.c));
 
       if (xSemaphoreTake(xMutexSerial, pdMS_TO_TICKS(100)) == pdTRUE) {
-        Serial.print("H: "); Serial.print(h, 1);
-        Serial.print(" | S: "); Serial.print(s, 2);
-        Serial.print(" | V: "); Serial.print(v, 2);
+        Serial.print("H: "); Serial.print(cor.h, 1);
+        Serial.print(" | S: "); Serial.print(cor.s, 2);
+        Serial.print(" | V: "); Serial.print(cor.v, 2);
         Serial.print(" || Resultado: "); Serial.println(nota);
         xSemaphoreGive(xMutexSerial);
       }
@@ -664,65 +625,4 @@ void tocarAudioNota(const char* nota) {
   else if (strcmp(nota, "Nenhuma Nota") == 0) id = AUDIO_SEM_NOTA;
   else id = AUDIO_NAO_IDENT;
   tocarAudio(id);
-}
-
-// ----------------- CLASSIFICACAO -----------------
-// Faixas de H, S e C levantadas na calibracao
-const char* identificarNota(float h, float s, float v, uint16_t c) {
-
-  // intensidade muito baixa
-  if (c < 45) {
-    return "Nenhuma Nota";
-  }
-
-  // --- R$ 20,00 ---
-  if (h >= 130.0f && h <= 158.0f &&
-      s >= 0.18f && s <= 0.40f) {
-    return "R$ 20,00";
-  }
-
-  // --- R$ 50,00 ---
-  if (h >= 160.0f && h <= 174.0f &&
-      s >= 0.25f && s <= 0.50f) {
-    return "R$ 50,00";
-  }
-
-  // --- R$ 10,00 ---
-  if (h >= 178.0f && h <= 191.0f &&
-      s >= 0.30f && s < 0.48f) {
-    return "R$ 10,00";
-  }
-
-  // --- R$ 5,00 ---
-  if (h >= 194.0f && h <= 202.0f &&
-      s >= 0.39f && s < 0.49f && c >= 110) {
-    return "R$ 5,00";
-  }
-
-  if (h >= 186.0f && h <= 194.0f &&
-      s >= 0.50f && s <= 0.70f && c <= 100) {
-    return "R$ 5,00";
-  }
-
-  // --- R$ 2,00 ---
-  if (h >= 194.5f && h <= 202.0f &&
-      s >= 0.50f && s <= 0.65f &&
-      c >= 60 && c <= 112) {
-    return "R$ 2,00";
-  }
-
-  // --- R$ 100,00 ---
-  if (h >= 188.0f && h <= 197.0f &&
-      s >= 0.50f && s <= 0.70f &&
-      c >= 120) {
-    return "R$ 100,00";
-  }
-
-  // --- R$ 200,00 ---
-  // Audio 0009 ja existe. Falta calibrar a faixa e descomentar.
-  // if (h >= ... && h <= ... && s >= ... && s <= ...) {
-  //   return "R$ 200,00";
-  // }
-
-  return "Nao identificada";
 }
