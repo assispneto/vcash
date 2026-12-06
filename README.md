@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="docs/img/logo.png" alt="VCash" width="420">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/img/logo_escuro.png">
+    <img src="docs/img/logo.png" alt="VCash" width="420">
+  </picture>
 </p>
 
 # VCash
