@@ -1,7 +1,4 @@
-// ----------------------------------------------------
-// Parametros de comportamento
-// ----------------------------------------------------
-
+// Parametros de comportamento do VCash
 // Tempos, limites e ajustes. Os pinos ficam em pinout.h.
 #pragma once
 #include <stdint.h>
@@ -17,11 +14,9 @@ constexpr uint8_t  LED_DUTY                = 80;                        // brilh
 constexpr uint8_t  LED2_DUTY               = 80;                        // brilho do led 2 (0-255)
 constexpr uint32_t ESTABILIZACAO_LED_MS    = 10;                        // espera da luz antes de ler
 
-
 // ----------------- BOTAO -----------------
 constexpr uint32_t PERIODO_BOTAO_MS        = 10;     // periodo de varredura
 constexpr uint8_t  DEBOUNCE_AMOSTRAS       = 3;      // leituras iguais para validar
-
 
 // ----------------- ENERGIA -----------------
 constexpr float    FATOR_DIVISOR           = 2.0f;   // divisor 100k + 100k
@@ -33,15 +28,24 @@ constexpr uint32_t PERIODO_BATERIA_S       = 60;     // le a bateria a cada 60 s
 constexpr uint32_t REPETE_AVISO_S          = 300;    // repete aviso de bateria fraca a cada 5 min
 constexpr uint32_t INATIVIDADE_MS          = 60000;  // sem uso por 60 s = deep sleep
 
-
 // ----------------- DIAGNOSTICO -----------------
 constexpr uint32_t PERIODO_DIAGNOSTICO_MS  = 30000;  // verifica perifericos a cada 30 s
-
 
 // ----------------- AUDIO -----------------
 constexpr uint8_t  DFPLAYER_VOLUME         = 30;     // 0 a 30
 constexpr uint16_t DFPLAYER_TIMEOUT_MS     = 300;    // espera maxima nas consultas ao modulo
 
+// ----------------- TASKS (pilha, prioridade e core) -----------------
+constexpr uint32_t STACK_BOTAO             = 2048;   // bytes
+constexpr uint32_t STACK_PADRAO            = 4096;   // bytes
+constexpr uint8_t  PRIO_BOTAO              = 3;      // maior: trabalho curto e periodico
+constexpr uint8_t  PRIO_LEITURA            = 2;
+constexpr uint8_t  PRIO_PROCESSA           = 2;
+constexpr uint8_t  PRIO_HSB                = 2;
+constexpr uint8_t  PRIO_ENERGIA            = 1;      // menor: manutencao
+constexpr uint8_t  PRIO_DIAGNOSTICO        = 1;
+constexpr uint8_t  CORE_USUARIO            = 1;      // botao, leitura e processamento
+constexpr uint8_t  CORE_MANUTENCAO         = 0;      // energia e diagnostico
 
 // ----------------- DEPURACAO -----------------
 // Continua como #define porque e usado em #if (compilacao condicional)

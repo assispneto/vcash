@@ -1,11 +1,5 @@
 #include <Arduino.h>
 
-// FreeRTOS
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-#include "freertos/queue.h"
-#include "freertos/semphr.h"
-
 #include "pinout.h"       // mapa de pinos
 #include "app_config.h"   // tempos e limites
 
@@ -16,163 +10,26 @@
 #include "hal_energia.h"          // bateria, NVS e deep sleep
 #include "mensagens.h"            // catalogo de audios do cartao SD
 
-typedef struct {
-  uint16_t r;
-  uint16_t g;
-  uint16_t b;
-  uint16_t c;
-  bool saturado;   // algum sensor saturou em alguma amostra
-} DadosSensor_t;
+#include "app/console.h"    // monitor serial seguro
+#include "app/recursos.h"   // filas, mutex, handles e atividade
+#include "app/voz.h"        // tocarMensagem
+#include "app/sistema.h"    // iniciarHardware e entrarDeepSleep
 
-SemaphoreHandle_t xMutexSerial;
-SemaphoreHandle_t xMutexPerifericos;
-QueueHandle_t xFilaCores;
-QueueHandle_t xFilaParaHSB;
-
-TaskHandle_t xTaskLeituraHandle       = NULL;
-TaskHandle_t xTaskProcessamentoHandle = NULL;
-TaskHandle_t xTaskCalcRGBtoHSBHandle  = NULL;
-TaskHandle_t xTaskBotaoHandle         = NULL;
-TaskHandle_t xTaskDiagnosticoHandle   = NULL;
-TaskHandle_t xTaskEnergiaHandle       = NULL;
-
-volatile uint32_t ultimaAtividadeMs = 0;   // ultimo uso (botao ou audio)
-volatile uint32_t tempoBotaoMs      = 0;   // instante do botao, para medir resposta
-
-void tocarMensagem(Mensagem mensagem);
-
+void vTaskBotao(void *pvParameters);
 void vTaskLeitura(void *pvParameters);
 void vTaskProcessamento(void *pvParameters);
 void vTaskCalcRGBtoHSB(void *pvParameters);
-void vTaskBotao(void *pvParameters);
 void vTaskDiagnostico(void *pvParameters);
 void vTaskEnergia(void *pvParameters);
 
-// ----------------- FUNCOES AUXILIARES -----------------
-static void logSerial(const char *msg) {
-  if (xSemaphoreTake(xMutexSerial, pdMS_TO_TICKS(100)) == pdTRUE) {
-    Serial.println(msg);
-    xSemaphoreGive(xMutexSerial);
-  }
-}
-
-static void imprimirAguardando() {
-  logSerial("-> Pressione o botao para uma nova leitura.");
-  logSerial("=========================================");
-}
-
-static void logStack(const char *nome) {
-#if DEBUG_STACK
-  if (xSemaphoreTake(xMutexSerial, pdMS_TO_TICKS(100)) == pdTRUE) {
-    Serial.printf("[stack] %s livre minimo: %u bytes\n", nome, (unsigned)uxTaskGetStackHighWaterMark(NULL));
-    xSemaphoreGive(xMutexSerial);
-  }
-#endif
-}
-
-static void registrarAtividade() {
-  ultimaAtividadeMs = millis();
-}
-
-static void criarTask(TaskFunction_t f, const char *nome, uint32_t stackBytes,
-                      UBaseType_t prio, TaskHandle_t *handle, BaseType_t core) {
-  if (xTaskCreatePinnedToCore(f, nome, stackBytes, NULL, prio, handle, core) != pdPASS) {
-    Serial.printf("Erro ao criar a task %s\n", nome);
-    for (;;) delay(1000);
-  }
-}
-
-// Fallback quando o DFPlayer falha (FOp01)
-// Notas: 1 a 7 bipes curtos (2, 5, 10, 20, 50, 100, 200)
-// Nao identificada: 1 longo | Sem nota: 2 longos | Bateria: 3 longos
-static void bipesFallback(Mensagem mensagem) {
-  switch (mensagem) {
-    case Mensagem::R2:                  buzzer::sequencia(1, 0); break;
-    case Mensagem::R5:                  buzzer::sequencia(2, 0); break;
-    case Mensagem::R10:                 buzzer::sequencia(3, 0); break;
-    case Mensagem::R20:                 buzzer::sequencia(4, 0); break;
-    case Mensagem::R50:                 buzzer::sequencia(5, 0); break;
-    case Mensagem::R100:                buzzer::sequencia(6, 0); break;
-    case Mensagem::R200:                buzzer::sequencia(7, 0); break;
-    case Mensagem::NaoIdentificada:     buzzer::sequencia(0, 1); break;
-    case Mensagem::SemNota:             buzzer::sequencia(0, 2); break;
-    case Mensagem::BateriaFraca:
-    case Mensagem::BateriaDescarregada: buzzer::sequencia(0, 3); break;
-    default: break;   // boas-vindas nao tem bipe
-  }
-}
-
-// Desliga os perifericos e entra em deep sleep.
-// Acorda quando o botao for pressionado.
-[[noreturn]] static void entrarDeepSleep(bool porBateria) {
-  // garante que nenhuma leitura ou audio esta em andamento
-  xSemaphoreTake(xMutexPerifericos, portMAX_DELAY);
-
-  cor::desligar();
-  audio::dormir();      // DFPlayer em modo de baixo consumo
-  buzzer::desligar();
-
-  if (xSemaphoreTake(xMutexSerial, pdMS_TO_TICKS(200)) == pdTRUE) {
-    Serial.println(porBateria ? "Bateria critica: entrando em deep sleep."
-                              : "Inatividade: entrando em deep sleep.");
-    Serial.flush();
-  }
-
-  energia::dormir(porBateria);
-}
-
 // ----------------- SETUP -----------------
 void setup() {
-  Serial.begin(115200);
+  console::iniciar(115200);
 
-  // Energia primeiro: trata o despertar antes de usar o pino do botao
-  energia::Config cfgEnergia;
-  cfgEnergia.pinoBateria = BAT_PIN;
-  cfgEnergia.fatorDivisor = FATOR_DIVISOR;
-  cfgEnergia.pinoDespertar = BOTAO_PIN;
-  bool acordouPeloBotao = energia::iniciar(cfgEnergia);
+  bool acordouPeloBotao = iniciarHardware();
 
-  if (acordouPeloBotao) {
-    Serial.println(energia::dormiuPorBateria() ? "Acordou pelo botao (estava sem bateria)."
-                                               : "Acordou pelo botao.");
-  }
-
-  energia::Historico historico = energia::lerHistorico();
-  Serial.printf("Desligamentos por bateria critica: %u (ultima tensao: %u mV)\n",
-                (unsigned)historico.desligamentosCriticos, (unsigned)historico.ultimaTensaoMv);
-
-  pinMode(BOTAO_PIN, INPUT_PULLUP);
-
-  // Sensores de cor e LEDs: pinos e ajustes vem de pinout.h e app_config.h
-  cor::Config cfgCor;
-  cfgCor.sda1 = SDA_PIN;   cfgCor.scl1 = SCL_PIN;
-  cfgCor.sda2 = SDA2_PIN;  cfgCor.scl2 = SCL2_PIN;
-  cfgCor.led1 = LED_PIN;   cfgCor.led2 = LED2_PIN;
-  cfgCor.dutyLed1 = LED_DUTY;
-  cfgCor.dutyLed2 = LED2_DUTY;
-  cfgCor.modo = MODO_SENSORES;
-  cfgCor.nAmostras = N_AMOSTRAS;
-  cfgCor.estabilizacaoMs = ESTABILIZACAO_LED_MS;
-  cfgCor.esperaExtraMs = ESPERA_EXTRA_AMOSTRA_MS;
-  cor::iniciar(cfgCor);
-
-  // Saida sonora
-  audio::Config cfgAudio;
-  cfgAudio.pinoRx = DFPLAYER_RX_PIN;
-  cfgAudio.pinoTx = DFPLAYER_TX_PIN;
-  cfgAudio.volume = DFPLAYER_VOLUME;
-  cfgAudio.timeoutMs = DFPLAYER_TIMEOUT_MS;
-  audio::iniciar(cfgAudio);
-  buzzer::iniciar(BUZZER_PIN);
-
-  xFilaCores        = xQueueCreate(5, sizeof(DadosSensor_t));
-  xFilaParaHSB      = xQueueCreate(5, sizeof(DadosSensor_t));
-  xMutexSerial      = xSemaphoreCreateMutex();
-  xMutexPerifericos = xSemaphoreCreateMutex();
-
-  if (xFilaCores == NULL || xFilaParaHSB == NULL ||
-      xMutexSerial == NULL || xMutexPerifericos == NULL) {
-    Serial.println("Erro ao criar recursos do FreeRTOS");
+  if (!criarRecursos()) {
+    console::println("Erro ao criar recursos do FreeRTOS");
     for (;;) delay(1000);
   }
 
@@ -180,28 +37,28 @@ void setup() {
 
   // Ao ligar normalmente toca boas-vindas. Ao acordar pelo botao, ja faz a leitura.
   if (!acordouPeloBotao) {
-    tocarMensagem(Mensagem::BoasVindas); 
+    tocarMensagem(Mensagem::BoasVindas);
   }
-  
+
   // Core 1: leitura e processamento | Core 0: energia e diagnostico
-  //         funcao             nome               stack prio handle                   core
-  criarTask(vTaskBotao,         "TaskBotao",       2048, 3, &xTaskBotaoHandle,         1);
-  criarTask(vTaskLeitura,       "TaskLeitura",     4096, 2, &xTaskLeituraHandle,       1);
-  criarTask(vTaskProcessamento, "TaskProcessa",    4096, 2, &xTaskProcessamentoHandle, 1);
-  criarTask(vTaskCalcRGBtoHSB,  "TaskCalcHSB",     4096, 2, &xTaskCalcRGBtoHSBHandle,  1);
-  criarTask(vTaskEnergia,       "TaskEnergia",     4096, 1, &xTaskEnergiaHandle,       0);
-  criarTask(vTaskDiagnostico,   "TaskDiagnostico", 4096, 1, &xTaskDiagnosticoHandle,   0);
+  //         funcao             nome               pilha         prioridade        handle                     core
+  criarTask(vTaskBotao,         "TaskBotao",       STACK_BOTAO,  PRIO_BOTAO,       &xTaskBotaoHandle,         CORE_USUARIO);
+  criarTask(vTaskLeitura,       "TaskLeitura",     STACK_PADRAO, PRIO_LEITURA,     &xTaskLeituraHandle,       CORE_USUARIO);
+  criarTask(vTaskProcessamento, "TaskProcessa",    STACK_PADRAO, PRIO_PROCESSA,    &xTaskProcessamentoHandle, CORE_USUARIO);
+  criarTask(vTaskCalcRGBtoHSB,  "TaskCalcHSB",     STACK_PADRAO, PRIO_HSB,         &xTaskCalcRGBtoHSBHandle,  CORE_USUARIO);
+  criarTask(vTaskEnergia,       "TaskEnergia",     STACK_PADRAO, PRIO_ENERGIA,     &xTaskEnergiaHandle,       CORE_MANUTENCAO);
+  criarTask(vTaskDiagnostico,   "TaskDiagnostico", STACK_PADRAO, PRIO_DIAGNOSTICO, &xTaskDiagnosticoHandle,   CORE_MANUTENCAO);
 
   if (acordouPeloBotao) {
-    tempoBotaoMs = millis();
+    registrarAperto();
     xTaskNotifyGive(xTaskLeituraHandle);
   }
 
-  Serial.println("Pressione o botao para fazer UMA leitura...");
+  console::println("Pressione o botao para fazer UMA leitura...");
 }
 
 void loop() {
-  vTaskDelete(NULL);
+  vTaskDelete(NULL);   // todo o trabalho fica nas tasks
 }
 
 // ----------------- TASK BOTAO -----------------
@@ -220,7 +77,7 @@ void vTaskBotao(void *pvParameters) {
       estadoEstavel = leitura;
       contador = 0;
       if (estadoEstavel == LOW && xTaskLeituraHandle != NULL) {
-        tempoBotaoMs = millis();
+        registrarAperto();
         registrarAtividade();
         xTaskNotifyGive(xTaskLeituraHandle);
       }
@@ -230,6 +87,7 @@ void vTaskBotao(void *pvParameters) {
 }
 
 // ----------------- TASK LEITURA -----------------
+// Espera o botao, adquire as amostras e envia a mediana
 void vTaskLeitura(void *pvParameters) {
   cor::Amostras amostras;
 
@@ -237,17 +95,17 @@ void vTaskLeitura(void *pvParameters) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 
     if (!cor::disponivel()) {
-      imprimirAguardando();
+      console::aguardando();
       continue;
     }
 
-    logSerial("=========================================");
-    logSerial("LEITURA INICIADA: mantenha a nota parada no sensor...");
+    console::println("=========================================");
+    console::println("LEITURA INICIADA: mantenha a nota parada no sensor...");
 
-    // aquisicao com acesso exclusivo aos perifericos
-    xSemaphoreTake(xMutexPerifericos, portMAX_DELAY);
-    cor::adquirir(amostras);
-    xSemaphoreGive(xMutexPerifericos);
+    {
+      Trava trava(xMutexPerifericos);   // acesso exclusivo aos perifericos
+      cor::adquirir(amostras);
+    }
 
     // mediana de cada canal descarta amostras com ruido
     DadosSensor_t med;
@@ -260,10 +118,10 @@ void vTaskLeitura(void *pvParameters) {
     ulTaskNotifyTake(pdTRUE, 0);   // descarta apertos feitos durante a leitura
 
     if (xQueueSend(xFilaCores, &med, pdMS_TO_TICKS(100)) != pdTRUE) {
-      logSerial("Erro: fila de cores cheia, leitura descartada.");
-      imprimirAguardando();
+      console::println("Erro: fila de cores cheia, leitura descartada.");
+      console::aguardando();
     }
-    logStack("Leitura");
+    console::pilha("Leitura");
   }
 }
 
@@ -273,59 +131,45 @@ void vTaskProcessamento(void *pvParameters) {
   DadosSensor_t d;
 
   for (;;) {
-    if (xQueueReceive(xFilaCores, &d, portMAX_DELAY) == pdTRUE) {
+    if (xQueueReceive(xFilaCores, &d, portMAX_DELAY) != pdTRUE) continue;
 
-      bool semNota = (d.c < LIMITE_PROXIMIDADE);
+    bool semNota = (d.c < LIMITE_PROXIMIDADE);
+    const char *estado = semNota    ? "Distante / Sem nota"
+                       : d.saturado ? "SATURADA: reduza ganho/integracao/LED"
+                                    : "Calculando...";
+    console::printf("R: %u | G: %u | B: %u | C: %u || Leitura: %s", d.r, d.g, d.b, d.c, estado);
 
-      if (xSemaphoreTake(xMutexSerial, pdMS_TO_TICKS(100)) == pdTRUE) {
-        Serial.print("R: "); Serial.print(d.r);
-        Serial.print(" | G: "); Serial.print(d.g);
-        Serial.print(" | B: "); Serial.print(d.b);
-        Serial.print(" | C: "); Serial.print(d.c);
-
-        if (semNota)         Serial.println(" || Leitura: Distante / Sem nota");
-        else if (d.saturado) Serial.println(" || Leitura SATURADA: reduza ganho/integracao/LED");
-        else                 Serial.println(" || Calculando...");
-        xSemaphoreGive(xMutexSerial);
-      }
-
-      if (semNota) {
-        tocarMensagem(Mensagem::SemNota);
-        imprimirAguardando();
-      } else if (d.saturado) {
-        tocarMensagem(Mensagem::NaoIdentificada);
-        imprimirAguardando();
-      } else if (xQueueSend(xFilaParaHSB, &d, pdMS_TO_TICKS(100)) != pdTRUE) {
-        logSerial("Erro: fila HSB cheia, leitura descartada.");
-        imprimirAguardando();
-      }
-      logStack("Processamento");
+    if (semNota) {
+      tocarMensagem(Mensagem::SemNota);
+      console::aguardando();
+    } else if (d.saturado) {
+      tocarMensagem(Mensagem::NaoIdentificada);
+      console::aguardando();
+    } else if (xQueueSend(xFilaParaHSB, &d, pdMS_TO_TICKS(100)) != pdTRUE) {
+      console::println("Erro: fila HSB cheia, leitura descartada.");
+      console::aguardando();
     }
+    console::pilha("Processamento");
   }
 }
 
 // ----------------- TASK RGB -> HSB -----------------
-// Converte para HSV e classifica a nota
+// Converte para HSV, classifica a cedula e anuncia
 void vTaskCalcRGBtoHSB(void *pvParameters) {
   DadosSensor_t dados;
 
   for (;;) {
-    if (xQueueReceive(xFilaParaHSB, &dados, portMAX_DELAY) == pdTRUE) {
+    if (xQueueReceive(xFilaParaHSB, &dados, portMAX_DELAY) != pdTRUE) continue;
 
-      CorHsv cor = rgbParaHsv(dados.r, dados.g, dados.b, dados.c);
-      Cedula cedula = classificar(cor, dados.c);
-        if (xSemaphoreTake(xMutexSerial, pdMS_TO_TICKS(100)) == pdTRUE) {
-        Serial.print("H: "); Serial.print(cor.h, 1);
-        Serial.print(" | S: "); Serial.print(cor.s, 2);
-        Serial.print(" | V: "); Serial.print(cor.v, 2);
-        Serial.print(" || Resultado: "); Serial.println(nomeCedula(cedula));
-        xSemaphoreGive(xMutexSerial);
-      }
+    CorHsv cor = rgbParaHsv(dados.r, dados.g, dados.b, dados.c);
+    Cedula cedula = classificar(cor, dados.c);
 
-      tocarMensagem(mensagemDaCedula(cedula));
-      imprimirAguardando();
-      logStack("CalcHSB");
-    }
+    console::printf("H: %.1f | S: %.2f | V: %.2f || Resultado: %s",
+                    cor.h, cor.s, cor.v, nomeCedula(cedula));
+
+    tocarMensagem(mensagemDaCedula(cedula));
+    console::aguardando();
+    console::pilha("CalcHSB");
   }
 }
 
@@ -335,30 +179,20 @@ void vTaskDiagnostico(void *pvParameters) {
   TickType_t ultimoWake = xTaskGetTickCount();
 
   for (;;) {
-    xSemaphoreTake(xMutexPerifericos, portMAX_DELAY);
-
-    bool estadoSensor1 = !cor::emUso(1) || cor::responde(1);
-    bool estadoSensor2 = !cor::emUso(2) || cor::responde(2);
-    bool estadoAudio   = audio::verificar();   // tambem ativa ou desativa o fallback
-
-    xSemaphoreGive(xMutexPerifericos);
-
-    if (xSemaphoreTake(xMutexSerial, pdMS_TO_TICKS(100)) == pdTRUE) {
-      Serial.println("=========================");
-      Serial.println("DIAGNOSTICO DO VCASH");
-      if (cor::emUso(1)) {
-        Serial.print("Sensor 1: ");
-        Serial.println(estadoSensor1 ? "OK" : "FALHA");
-      }
-      if (cor::emUso(2)) {
-        Serial.print("Sensor 2: ");
-        Serial.println(estadoSensor2 ? "OK" : "FALHA");
-      }
-      Serial.print("DFPlayer: ");
-      Serial.println(estadoAudio ? "OK" : "FALHA (usando buzzer)");
-      Serial.println("=========================");
-      xSemaphoreGive(xMutexSerial);
+    bool estadoSensor1, estadoSensor2, estadoAudio;
+    {
+      Trava trava(xMutexPerifericos);
+      estadoSensor1 = !cor::emUso(1) || cor::responde(1);
+      estadoSensor2 = !cor::emUso(2) || cor::responde(2);
+      estadoAudio   = audio::verificar();   // tambem ativa ou desativa o fallback
     }
+
+    console::println("=========================");
+    console::println("DIAGNOSTICO DO VCASH");
+    if (cor::emUso(1)) console::printf("Sensor 1: %s", estadoSensor1 ? "OK" : "FALHA");
+    if (cor::emUso(2)) console::printf("Sensor 2: %s", estadoSensor2 ? "OK" : "FALHA");
+    console::printf("DFPlayer: %s", estadoAudio ? "OK" : "FALHA (usando buzzer)");
+    console::println("=========================");
 
     if (!estadoSensor1 || !estadoSensor2 || !estadoAudio) {
       buzzer::alerta();
@@ -384,15 +218,11 @@ void vTaskEnergia(void *pvParameters) {
     if (segundos >= PERIODO_BATERIA_S) {
       segundos = 0;
       uint32_t mv = energia::lerBateriaMv();
-
-      if (xSemaphoreTake(xMutexSerial, pdMS_TO_TICKS(100)) == pdTRUE) {
-        Serial.printf("Bateria: %u mV\n", (unsigned)mv);
-        xSemaphoreGive(xMutexSerial);
-      }
+      console::printf("Bateria: %u mV", (unsigned)mv);
 
       if (mv < BAT_AUSENTE_MV) {
         // leitura impossivel para a celula: divisor desligado
-        if (!divisorAusente) logSerial("Aviso: leitura de bateria invalida, monitoramento ignorado.");
+        if (!divisorAusente) console::println("Aviso: leitura de bateria invalida, monitoramento ignorado.");
         divisorAusente = true;
       } else if (mv < BAT_CRITICA_MV) {
         // confirma depois de 2 s para evitar queda momentanea durante o audio
@@ -418,34 +248,11 @@ void vTaskEnergia(void *pvParameters) {
     }
 
     // ---- Inatividade ----
-    if ((millis() - ultimaAtividadeMs) >= INATIVIDADE_MS) {
+    if (msSemAtividade() >= INATIVIDADE_MS) {
       entrarDeepSleep(false);
     }
 
     segundos += PERIODO_ENERGIA_MS / 1000;
     vTaskDelayUntil(&ultimoWake, pdMS_TO_TICKS(PERIODO_ENERGIA_MS));
   }
-}
-
-// ----------------- AUDIO -----------------
-// Toca uma mensagem. Se o DFPlayer falhar, usa o buzzer.
-void tocarMensagem(Mensagem mensagem) {
-  xSemaphoreTake(xMutexPerifericos, portMAX_DELAY);
-  if (audio::operante()) audio::tocar(static_cast<uint8_t>(mensagem));
-  else                   bipesFallback(mensagem);
-  xSemaphoreGive(xMutexPerifericos);
-
-  // mede o tempo entre o botao e o comando de audio (RNF03)
-  bool avisoDeBateria = (mensagem == Mensagem::BateriaFraca ||
-                         mensagem == Mensagem::BateriaDescarregada);
-  if (tempoBotaoMs != 0 && !avisoDeBateria) {
-    uint32_t dt = millis() - tempoBotaoMs;
-    tempoBotaoMs = 0;
-    if (xSemaphoreTake(xMutexSerial, pdMS_TO_TICKS(100)) == pdTRUE) {
-      Serial.printf("Tempo botao -> comando de audio: %u ms\n", (unsigned)dt);
-      xSemaphoreGive(xMutexSerial);
-    }
-  }
-
-  registrarAtividade();
 }
