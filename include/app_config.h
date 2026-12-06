@@ -50,3 +50,17 @@ constexpr uint8_t  CORE_MANUTENCAO         = 0;      // energia e diagnostico
 // ----------------- DEPURACAO -----------------
 // Continua como #define porque e usado em #if (compilacao condicional)
 #define DEBUG_STACK 0    // 1 = mostra a pilha livre de cada task
+
+// ----------------- VERIFICACOES (tempo de compilacao) -----------------
+// Se algum valor acima for alterado para algo invalido,
+// o projeto nem compila e a mensagem diz o motivo.
+static_assert(MODO_SENSORES <= 2, "MODO_SENSORES deve ser 0, 1 ou 2");
+static_assert(N_AMOSTRAS % 2 == 1, "N_AMOSTRAS deve ser impar para a mediana ter um valor central");
+static_assert(DEBOUNCE_AMOSTRAS >= 1, "DEBOUNCE_AMOSTRAS deve ser pelo menos 1");
+static_assert(BAT_AUSENTE_MV < BAT_CRITICA_MV && BAT_CRITICA_MV < BAT_FRACA_MV,
+              "Limites de bateria fora de ordem: AUSENTE < CRITICA < FRACA");
+static_assert(PERIODO_ENERGIA_MS >= 1000 && PERIODO_ENERGIA_MS % 1000 == 0,
+              "PERIODO_ENERGIA_MS deve ser multiplo de 1000 (a task conta segundos)");
+static_assert(INATIVIDADE_MS > PERIODO_ENERGIA_MS, "INATIVIDADE_MS deve ser maior que PERIODO_ENERGIA_MS");
+static_assert(DFPLAYER_VOLUME <= 30, "DFPLAYER_VOLUME vai de 0 a 30");
+static_assert(CORE_USUARIO <= 1 && CORE_MANUTENCAO <= 1, "O ESP32 so tem os cores 0 e 1");

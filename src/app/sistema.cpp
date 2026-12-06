@@ -8,6 +8,9 @@
 #include "recursos.h"
 #include "sistema.h"
 
+// Verificacao que depende de dois modulos: config e hal_cor
+static_assert(N_AMOSTRAS <= cor::MAX_AMOSTRAS, "N_AMOSTRAS maior que o vetor do hal_cor (MAX_AMOSTRAS)");
+
 bool iniciarHardware() {
   // Energia primeiro: trata o despertar antes de usar o pino do botao
   energia::Config cfgEnergia;

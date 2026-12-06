@@ -10,6 +10,7 @@
 #include <Arduino.h>
 
 #include "mensagens.h"
+#include "versao.h"
 
 #include "app/console.h"    // monitor serial seguro
 #include "app/recursos.h"   // filas, mutex e atividade
@@ -19,6 +20,7 @@
 
 void setup() {
   console::iniciar(115200);
+  console::printf("%s v%s (compilado em %s %s)", FIRMWARE_NOME, FIRMWARE_VERSAO, __DATE__, __TIME__);
 
   bool acordouPeloBotao = iniciarHardware();
 
